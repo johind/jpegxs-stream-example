@@ -53,8 +53,9 @@ In a second terminal, send ten seconds of moving color bars:
 build/release/jxs-send --format 2160p50 --frames 500
 ```
 
-On an Apple M5, both programs together use about 2.7 CPU cores for this and lose no packets. If
-yours cannot keep up, try `--format 1080p50` and `-video_size 1920x1080`.
+On an Apple M5, both programs together use about 2.7 CPU cores for this and lose no packets. libjxsv
+and librtp take about 1% of that; the codec and the kernel's UDP stack take nearly all the rest. If
+your machine cannot keep up, try `--format 1080p50` and `-video_size 1920x1080`.
 
 On Linux, raise the socket buffer limit first, or the receiver loses packets at 2160p50:
 
