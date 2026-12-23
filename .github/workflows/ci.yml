@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      # Building GStreamer's JPEG XS plugins takes minutes, so the layers are cached.
+      - uses: docker/build-push-action@v7
+        with:
+          context: tests/interop
+          tags: jxs-interop
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: sudo sysctl -w net.core.rmem_max=4194304
+      - run: docker run --rm -v "$PWD:/src:ro" jxs-interop
+
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - run: cmake --preset dev
+      - run: cmake --build --preset dev --parallel
+      - run: ctest --preset dev
