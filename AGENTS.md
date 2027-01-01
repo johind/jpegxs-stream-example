@@ -20,10 +20,9 @@ Pinned editions:
 - RFC 3550
 - RFC 9134
 - RFC 8866
+- RFC 4570
 - ISO/IEC 21122-2:2019, for the level of each format
-- SMPTE ST 2110-10:2022
-- SMPTE ST 2110-21:2022
-- SMPTE ST 2110-22:2022
+- SMPTE ST 2110-21:2022, for how fast `jxs-send` makes up lost time. It does not claim compliance
 
 ## Tests
 

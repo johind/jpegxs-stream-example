@@ -13,7 +13,7 @@ if(JXS_BUILD_INTEROP_TESTS)
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-set(receiver_cases local reorder loss gaps capture-failure mismatch sdp multicast)
+set(receiver_cases local reorder loss window capture-failure size sdp multicast)
 if(JXS_BUILD_INTEROP_TESTS)
     list(APPEND receiver_cases gstreamer)
 endif()

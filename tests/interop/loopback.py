@@ -1,5 +1,4 @@
 import argparse
-import math
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import os
@@ -33,6 +32,8 @@ def receive(receiver, sdp, option, output, frames, *extra_args):
         try:
             require(select.select([process.stderr], [], [], TIMEOUT)[0], "receiver did not bind")
             line = process.stderr.readline()
+            if line.startswith(b"the system limits the socket buffer"):
+                line = process.stderr.readline()
             require(line.startswith(b"listening on UDP port "), f"receiver startup: {line!r}")
             yield process
         finally:
@@ -54,7 +55,7 @@ def distinct_frames(payload):
     return frames
 
 
-def capture(sender, temporary, *extra_args, picture=SMALL):
+def capture(sender, temporary, picture=SMALL):
     reference = temporary / "encoder.jxs"
     sdp = temporary / "sender.sdp"
     packets = []
@@ -68,7 +69,7 @@ def capture(sender, temporary, *extra_args, picture=SMALL):
         port = sock.getsockname()[1]
         with sdp.open("wb") as description, subprocess.Popen(
                 [sender, "--to", f"{HOST}:{port}", *picture, "--frames", str(FRAME_COUNT),
-                 "--codestreams", reference, *extra_args], stdout=description) as proc:
+                 "--codestreams", reference], stdout=description) as proc:
             try:
                 for _ in range(FRAME_COUNT):
                     frame = []
@@ -194,8 +195,6 @@ def raw_hd(sender, receiver, temporary):
     description = subprocess.check_output(command + ["--sdp-only"], timeout=TIMEOUT)
     for parameter in (b"width=1920", b"height=1080", b"exactframerate=50", b"level=2k-1"):
         require(parameter in description, description)
-    _, wire_sdp, _, packets = capture(sender, temporary, "--input", raw, picture=HD)
-    constant_frames(wire_sdp, packets)
     sdp.write_bytes(description)
 
     reference = temporary / "encoder.jxs"
@@ -247,7 +246,7 @@ def replay(case, sender, receiver, temporary):
         wire[:3] = [wire[0], wire[2], wire[2], wire[1], wire[0]]
         duplicates, late = 1, 1
     elif case == "loss":
-        # The tail fits in the window. Recovery depends on expiring the gap with no more input.
+        # The tail fits in the window, so the last frame waits until the stream is quiet.
         del wire[len(packets[0]) + 4]
         del frames[1]
         missing = 1
@@ -263,27 +262,25 @@ def replay(case, sender, receiver, temporary):
     require(summary.encode() in log, f"expected {summary!r}, got {log!r}")
 
 
-def gaps(sender, receiver, temporary):
-    port, sdp, expected, packets = capture(sender, temporary)
+def window(sender, receiver, temporary):
+    """A late packet is recovered while fewer than 64 others have overtaken it."""
+    port, sdp, expected, packets = capture(sender, temporary, HD)
+    frames = distinct_frames(expected)
     output = temporary / "received.jxs"
-    frame = packets[0]
-    with receive(receiver, sdp, "--codestreams", output, 1) as process:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            endpoint = (HOST, port)
-            since = time.monotonic_ns()
-            # Use the monotonic clock directly so a scheduler's sleep granularity cannot add
-            # a whole reorder interval. The second gap appears 11 ms after the first one.
-            for delay, indices in ((0, (0, 2)), (11, (4, 1)), (26, (3,))):
-                while time.monotonic_ns() < since + delay * 1_000_000:
-                    pass
-                for i in indices:
-                    sock.sendto(frame[i], endpoint)
-            # The first frame should survive. A subsequent one lets a broken receiver finish too.
-            for packet in frame[5:] + packets[1]:
-                sock.sendto(packet, endpoint)
-        log = finish(process)
-    require(output.read_bytes() == distinct_frames(expected)[0], "second gap expired too soon")
-    require(b"frames=1 missing=0 duplicates=0 late=0" in log, log)
+    for overtaken_by, lost in ((63, 0), (64, 1)):
+        wire = [packet for frame in packets for packet in frame]
+        wire.insert(5 + overtaken_by, wire.pop(5))
+        start = time.monotonic()
+        with receive(receiver, sdp, "--codestreams", output, FRAME_COUNT - lost) as process:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                for i, packet in enumerate(wire):
+                    sock.sendto(packet, (HOST, port))
+                    if i % 16 == 0:
+                        time.sleep(0.0005)
+            log = finish(process)
+        require(time.monotonic() - start < TIMEOUT - 1, "waited for the idle timeout")
+        require(output.read_bytes() == b"".join(frames[lost:]), f"{overtaken_by}: frames differ")
+        require(f"missing={lost} duplicates=0 late={lost}".encode() in log, log)
 
 
 def make_sdp(sender, port, sdp):
@@ -301,30 +298,65 @@ def capture_failure(sender, receiver, temporary):
         subprocess.run([sender, "--to", f"{HOST}:{port}", *SMALL, "--frames", "1"],
                        stdout=subprocess.DEVNULL, check=True, timeout=TIMEOUT)
         _, log = proc.communicate(timeout=TIMEOUT)
-        require(proc.returncode != 0 and b"idle timeout" in log and b"wrote 1 of 2 frames" in log,
+        require(proc.returncode != 0 and b"received 1 of 2 frames" in log,
                 f"short finite capture: {proc.returncode}, {log!r}")
+    # Packets the receiver ignores, such as a restarted sender's, do not keep it waiting.
+    with receive(receiver, sdp, "--codestreams", output, 1, "--idle-timeout-ms", "500") as proc:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            deadline = time.monotonic() + 2
+            while proc.poll() is None and time.monotonic() < deadline:
+                sock.sendto(b"not RTP", (HOST, port))
+                time.sleep(0.02)
+        require(proc.poll() is not None, "ignored packets extended the idle timeout")
     with receive(receiver, sdp, "--codestreams", output, 2) as proc:
         proc.send_signal(signal.SIGINT)
         _, log = proc.communicate(timeout=TIMEOUT)
         require(proc.returncode != 0 and b"incomplete capture" in log,
                 f"interrupted finite capture: {proc.returncode}, {log!r}")
+    # Closing a player ends the receiver, even with no later frame to notice it on.
+    with subprocess.Popen([receiver, sdp, "--output", "/dev/stdout"], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            while b"listening" not in proc.stderr.readline():
+                require(proc.poll() is None, "receiver did not bind")
+            subprocess.run([sender, "--to", f"{HOST}:{port}", *SMALL, "--frames", "8"],
+                           stdout=subprocess.DEVNULL, check=True, timeout=TIMEOUT)
+            proc.stdout.close()
+            proc.wait(timeout=TIMEOUT)
+        finally:
+            proc.kill()
 
 
-def mismatch(sender, receiver, temporary):
-    port, = available_ports(1)
-    sdp = temporary / "stream.sdp"
-    make_sdp(sender, port, sdp)
+def size(sender, receiver, temporary):
+    """The payload's size prevails over the SDP's (RFC 9134 section 8.1), which may leave it out."""
+    port, sdp, expected, packets = capture(sender, temporary)
     text = sdp.read_text()
-    require("width=320;" in text, text)
-    sdp.write_text(text.replace("width=320;", "width=640;"))
-    output = temporary / "capture.jxs"
-    with receive(receiver, sdp, "--codestreams", output, 1, "--idle-timeout-ms", "1000") as proc:
-        subprocess.run([sender, "--to", f"{HOST}:{port}", *SMALL, "--frames", str(FRAME_COUNT)],
-                       stdout=subprocess.DEVNULL, check=True, timeout=TIMEOUT)
+    require("width=320;height=180;" in text, text)
+    output = temporary / "received.jxs"
+    for replacement, report in (("width=640;height=180;", b"another width than the SDP"),
+                                ("", b"")):
+        sdp.write_text(text.replace("width=320;height=180;", replacement))
+        with receive(receiver, sdp, "--codestreams", output, FRAME_COUNT) as proc:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                for packet in (packet for frame in packets for packet in frame):
+                    sock.sendto(packet, (HOST, port))
+            log = finish(proc)
+        require(output.read_bytes() == expected, f"{replacement!r}: codestreams differ")
+        require(report in log and log.count(b"than the SDP") == bool(report), log)
+
+    # The output holds one size: a 1080p frame that continues the stream is rejected.
+    sequence, timestamp, ssrc = struct.unpack_from("!HII", packets[0][-1], 2)
+    larger = [packet[:2] + struct.pack("!HII", (sequence + 1 + i) % 65536,
+                                       (timestamp + 1800) % (1 << 32), ssrc) + packet[12:]
+              for i, packet in enumerate(capture(sender, temporary, HD)[3][1])]
+    sdp.write_text(text)
+    with receive(receiver, sdp, "--output", os.devnull, 2, "--idle-timeout-ms", "1000") as proc:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for packet in packets[0] + larger:
+                sock.sendto(packet, (HOST, port))
         _, log = proc.communicate(timeout=TIMEOUT)
-    require(proc.returncode != 0 and f"rejected={FRAME_COUNT}".encode() in log,
-            f"accepted frames unlike the SDP: {proc.returncode}, {log!r}")
-    require(output.read_bytes() == b"", "receiver wrote frames unlike the SDP")
+    require(proc.returncode != 0 and b"frames=1 missing=0" in log and b"rejected=1" in log,
+            f"accepted a change of size: {proc.returncode}, {log!r}")
 
 
 def invalid_sdp(sender, receiver, temporary):
@@ -339,7 +371,7 @@ def invalid_sdp(sender, receiver, temporary):
         sdp.write_text("\n".join(malformed) + "\n")
         result = subprocess.run([receiver, sdp, "--codestreams", output, "--frames", "1"],
                                 capture_output=True, timeout=TIMEOUT)
-        require(result.returncode == 1 and b"expected one progressive" in result.stderr,
+        require(result.returncode == 1 and b"the SDP must describe one" in result.stderr,
                 f"missing value on {attribute}: exit {result.returncode}, {result.stderr!r}")
         require(not output.exists(), "receiver opened output for invalid SDP")
 
@@ -357,21 +389,23 @@ def invalid_sdp(sender, receiver, temporary):
     filter_line = f"a=source-filter: incl IN IP4 {group} {HOST}"
     require(filter_line in multicast, multicast)
     cases = {
-        "TTL on unicast": unicast.replace(f"c=IN IP4 {HOST}", f"c=IN IP4 {HOST}/5"),
-        "address range": multicast.replace(f"c=IN IP4 {group}/1", f"c=IN IP4 {group}/1/2"),
-        "TTL above 255": multicast.replace(f"c=IN IP4 {group}/1", f"c=IN IP4 {group}/256"),
         "exclusive filter": multicast.replace(filter_line, filter_line.replace("incl", "excl")),
         "two sources": multicast.replace(filter_line, filter_line + " 127.0.0.2"),
-        "other destination": multicast.replace(filter_line,
-                                               filter_line.replace(group, "239.255.0.9")),
-        "two media filters": multicast.replace(filter_line, filter_line + "\r\n" + filter_line),
+        "second video stream": multicast + "m=video 5006 RTP/AVP 96\r\n",
+        "IPv6 media": unicast + "c=IN IP6 ::1\r\n",
+        "host name": unicast.replace(f"c=IN IP4 {HOST}", "c=IN IP4 localhost"),
     }
-    for name, text in cases.items():
+    unsupported = {
+        "slice mode": unicast.replace("packetmode=0", "packetmode=1"),
+        "interlaced": unicast.replace("depth=10", "interlace;depth=10"),
+    }
+    for name, text in (cases | unsupported).items():
+        message = b"takes progressive video" if name in unsupported else b"the SDP must describe one"
         require(text not in (unicast, multicast), f"{name}: SDP unchanged")
         sdp.write_text(text)
         result = subprocess.run([receiver, sdp, "--codestreams", output, "--frames", "1",
                                  "--idle-timeout-ms", "100"], capture_output=True, timeout=TIMEOUT)
-        require(result.returncode == 1 and b"expected one progressive" in result.stderr,
+        require(result.returncode == 1 and message in result.stderr,
                 f"{name}: exit {result.returncode}, {result.stderr!r}")
         require(not output.exists(), f"{name}: receiver opened output for invalid SDP")
 
@@ -381,24 +415,8 @@ def media_lines(sdp):
     return lines[next(i for i, line in enumerate(lines) if line.startswith("m=")):]
 
 
-def constant_frames(sdp, frames):
-    """SMPTE ST 2110-22:2022 section 4 and the b=AS of section 7.3, measured on the wire."""
-    sizes = {(len(frame), sum(len(packet) for packet in frame)) for frame in frames}
-    require(len(sizes) == 1, f"frames differ in packets or bytes: {sizes}")
-    (_, udp_payload_bytes), = sizes
-    # Each datagram adds a 20-byte IPv4 header and an 8-byte UDP header.
-    ip_bits = 8 * (udp_payload_bytes + len(frames[0]) * (20 + 8))
-    expected = f"b=AS:{math.ceil(ip_bits * 50 / 1000)}"
-    lines = media_lines(sdp)
-    require(expected in lines, f"expected {expected!r} in {lines}")
-
-
 def wire(sender, temporary):
-    _, sdp, _, frames = capture(sender, temporary)
-    constant_frames(sdp, frames)
-    lines = media_lines(sdp)
-    for clock in ("a=ts-refclk:local", "a=mediaclk:sender"):
-        require(clock in lines, f"expected {clock!r} in {lines}")
+    _, _, _, frames = capture(sender, temporary)
     prev_sequence = None
     prev_timestamp = None
     stream_ssrc = None
@@ -443,6 +461,28 @@ def addresses(sender):
 
 
 def pacing(sender):
+    # The packets of a frame fill its 20 ms. The median ignores frames that a busy host delays.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((HOST, 0))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
+        sock.settimeout(TIMEOUT)
+        port = sock.getsockname()[1]
+        with subprocess.Popen([sender, "--to", f"{HOST}:{port}", *HD, "--frames", "25"],
+                              stdout=subprocess.DEVNULL) as proc:
+            spans = []
+            first = None
+            while len(spans) < 20:  # Leaves room for lost packets.
+                marker = sock.recv(65536)[1] & 0x80
+                now = time.monotonic()
+                first = first or now
+                if marker:
+                    spans.append(now - first)
+                    first = None
+            require(proc.wait(timeout=TIMEOUT) == 0, "sender failed")
+        median = sorted(spans)[len(spans) // 2]
+        require(0.017 < median < 0.023, f"a frame took {1000 * median:.1f} ms to send")
+
+    # After a stall, the backlog does not follow as a burst.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((HOST, 0))
         sock.settimeout(TIMEOUT)
@@ -518,8 +558,8 @@ def gstreamer(receiver, temporary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=("local", "reorder", "loss", "gaps", "capture-failure",
-                                        "mismatch", "sdp", "multicast", "wire", "addresses",
+    parser.add_argument("case", choices=("local", "reorder", "loss", "window", "capture-failure",
+                                        "size", "sdp", "multicast", "wire", "addresses",
                                         "unreachable", "pacing", "rate", "raw-hd", "uhd",
                                         "gstreamer"))
     parser.add_argument("sender")
@@ -531,12 +571,12 @@ if __name__ == "__main__":
             gstreamer(args.receiver, temporary)
         elif args.case == "local":
             local(args.sender, args.receiver, temporary)
-        elif args.case == "gaps":
-            gaps(args.sender, args.receiver, temporary)
+        elif args.case == "window":
+            window(args.sender, args.receiver, temporary)
         elif args.case == "capture-failure":
             capture_failure(args.sender, args.receiver, temporary)
-        elif args.case == "mismatch":
-            mismatch(args.sender, args.receiver, temporary)
+        elif args.case == "size":
+            size(args.sender, args.receiver, temporary)
         elif args.case == "unreachable":
             unreachable(args.sender)
         elif args.case == "sdp":

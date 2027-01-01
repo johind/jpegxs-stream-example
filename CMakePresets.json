@@ -17,18 +17,11 @@
         "CMAKE_COMPILE_WARNING_AS_ERROR": "ON",
         "JXS_BUILD_TESTS": "ON"
       }
-    },
-    {
-      "name": "interop",
-      "inherits": "dev",
-      "binaryDir": "${sourceDir}/build/interop",
-      "cacheVariables": { "JXS_BUILD_INTEROP_TESTS": "ON" }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
-    { "name": "dev", "configurePreset": "dev" },
-    { "name": "interop", "configurePreset": "interop" }
+    { "name": "dev", "configurePreset": "dev" }
   ],
   "testPresets": [
     {
@@ -36,7 +29,6 @@
       "configurePreset": "dev",
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error" }
-    },
-    { "name": "interop", "inherits": "dev", "configurePreset": "interop" }
+    }
   ]
 }
