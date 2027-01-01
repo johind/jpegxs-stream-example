@@ -8,7 +8,7 @@ option(JXS_BUILD_INTEROP_TESTS "Build the GStreamer interoperability tests" OFF)
 include(FetchContent)
 FetchContent_Declare(librtp EXCLUDE_FROM_ALL GIT_SHALLOW ON GIT_TAG v0.2.0
     GIT_REPOSITORY https://github.com/johind/librtp.git)
-FetchContent_Declare(libjxsv EXCLUDE_FROM_ALL GIT_SHALLOW ON GIT_TAG v0.2.0
+FetchContent_Declare(libjxsv EXCLUDE_FROM_ALL GIT_SHALLOW ON GIT_TAG v0.3.0
     GIT_REPOSITORY https://github.com/johind/libjxsv.git)
 FetchContent_Declare(svt_jpeg_xs EXCLUDE_FROM_ALL GIT_SHALLOW ON GIT_TAG v0.10.0
     GIT_REPOSITORY https://github.com/OpenVisualCloud/SVT-JPEG-XS.git)

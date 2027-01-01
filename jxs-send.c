@@ -157,7 +157,7 @@ typedef struct stream_description
 {
     jxsv_media_parameters sdp;           /* The a=fmtp line. */
     jxsv_picture_segment_metadata boxes; /* What precedes every codestream. */
-    jxsv_stream_config config;           /* How the packetizer splits it. */
+    jxsv_stream_config config;           /* What the RTP payloads carry. */
 } stream_description;
 
 static int describe_stream(const video_format *format, stream_description *stream)
@@ -178,7 +178,7 @@ static int describe_stream(const video_format *format, stream_description *strea
         .frame_rate_numerator = FPS,
         .frame_rate_denominator = 1,
         .sampling = JXSV_MEDIA_SAMPLING_YCBCR_422,
-        .colorimetry = JXSV_MEDIA_COLOR_BT709,
+        .colorimetry = JXSV_MEDIA_COLORIMETRY_BT709,
         .tcs = JXSV_MEDIA_TCS_SDR,
         .range = JXSV_MEDIA_RANGE_NARROW,
     };
@@ -188,7 +188,7 @@ static int describe_stream(const video_format *format, stream_description *strea
         .frame_rate_numerator = FPS,
         .frame_rate_denominator = 1,
         .sample_bit_depth = DEPTH,
-        .sampling_structure = 0, /* 4:2:2 */
+        .sampling_structure = JXSV_SAMPLING_YCBCR_422,
         .ppih = PROFILE,
         .plev = (uint16_t)((format->level << 8) | SUBLEVEL),
         .colour_primaries = 1, /* BT.709, here and in the next two fields */
@@ -199,13 +199,12 @@ static int describe_stream(const video_format *format, stream_description *strea
         .transmission_mode = JXSV_TRANSMISSION_SEQUENTIAL,
         .packetization_mode = JXSV_PACKETIZATION_CODESTREAM,
         .scan_mode = JXSV_SCAN_PROGRESSIVE,
-        .maximum_payload_size = PAYLOAD_BYTES,
         .width = format->width,
         .height = format->height,
     };
     uint32_t mismatches = 0;
-    if (jxsv_media_parameters_validate(&stream->sdp, &stream->config, &stream->boxes,
-                                       &mismatches) != JXSV_STATUS_OK)
+    if (jxsv_media_parameters_compare(&stream->sdp, &stream->config, &stream->boxes,
+                                      &mismatches) != JXSV_STATUS_OK)
     {
         fprintf(stderr, "the SDP disagrees with the stream (JXSV_MEDIA_* 0x%" PRIx32 ")\n",
                 mismatches);
@@ -470,9 +469,9 @@ static int64_t wait_until(int64_t deadline)
 static int send_picture(int udp, jxsv_packetizer *packetizer, const uint8_t *picture, size_t size,
                         rtp_header *header, packet_schedule *schedule)
 {
-    const jxsv_frame frame = {{picture, NULL}, {size, 0}};
+    const jxsv_span frame = {picture, size};
     size_t packets;
-    jxsv_status status = jxsv_packetizer_begin_frame(packetizer, &frame);
+    jxsv_status status = jxsv_packetizer_begin_frame(packetizer, &frame, 1);
     if (status == JXSV_STATUS_OK)
         status = jxsv_packetizer_frame_packets(packetizer, &packets);
 
@@ -535,10 +534,10 @@ static int send_picture(int udp, jxsv_packetizer *packetizer, const uint8_t *pic
 static int send_stream(int udp, frame_encoder *encoder, const stream_description *stream,
                        const video_format *format, uint32_t frames, rtp_header *header)
 {
-    const size_t data_bytes = PAYLOAD_BYTES - JXSV_PAYLOAD_HEADER_SIZE;
-    jxsv_stream_config config = stream->config;
-    config.maximum_picture_size = encoder->picture_capacity;
-    config.maximum_packets = (encoder->picture_capacity + data_bytes - 1u) / data_bytes;
+    const jxsv_packetizer_config config = {
+        .stream = stream->config,
+        .maximum_payload_size = PAYLOAD_BYTES,
+    };
     jxsv_packetizer packetizer;
     if (jxsv_packetizer_init(&packetizer, &config, NULL, 0) != JXSV_STATUS_OK)
     {

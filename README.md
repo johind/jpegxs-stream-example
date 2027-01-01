@@ -72,8 +72,8 @@ which makes the `picture` below. libjxsv returns it one payload at a time, and l
 header for each. `writev` sends the RTP header, the payload header, and the data as one datagram:
 
 ```c
-const jxsv_frame frame = {{picture, NULL}, {size, 0}};
-jxsv_status status = jxsv_packetizer_begin_frame(&packetizer, &frame);
+const jxsv_span frame = {picture, size};
+jxsv_status status = jxsv_packetizer_begin_frame(&packetizer, &frame, 1);
 
 jxsv_packetizer_packet payload;
 while (status == JXSV_STATUS_OK &&
