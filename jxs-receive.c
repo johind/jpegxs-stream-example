@@ -332,7 +332,7 @@ static void *write_frames(void *arg)
 
 /* Returns 1 when the frame is queued, 0 when the writer is too far behind to take it, and -1 when
  * the writer has failed. */
-static int queue_frame(frame_writer *w, const jxsv_codestream_view *codestream)
+static int queue_frame(frame_writer *w, const jxsv_span *codestream)
 {
     pthread_mutex_lock(&w->mutex);
     int failed = w->failed, full = w->count == FRAME_BUFFERS;
@@ -384,15 +384,11 @@ static int open_depacketizer(receiver *r)
         .transmission_mode = JXSV_TRANSMISSION_SEQUENTIAL,
         .packetization_mode = JXSV_PACKETIZATION_CODESTREAM,
         .scan_mode = JXSV_SCAN_PROGRESSIVE,
-        .maximum_payload_size = MAX_PAYLOAD,
-        .maximum_picture_size = MAX_PICTURE,
-        .maximum_packets = MAX_PACKETS,
-        /* An SDP may leave the size out, and libjxsv reads it from each codestream anyway. */
-        .width = sdp->width != 0 ? sdp->width : 2,
-        .height = sdp->height != 0 ? sdp->height : 2,
+        .width = sdp->width, /* Both 0 if the SDP leaves them out. */
+        .height = sdp->height,
     };
     uint32_t mismatches;
-    if (jxsv_media_parameters_validate(sdp, &r->config, NULL, &mismatches) != JXSV_STATUS_OK)
+    if (jxsv_media_parameters_compare(sdp, &r->config, NULL, &mismatches) != JXSV_STATUS_OK)
     {
         fprintf(stderr, "this receiver takes progressive video in sequential codestream mode\n");
         return 0;
@@ -405,12 +401,13 @@ static int open_depacketizer(receiver *r)
 static void report_sdp_mismatches(const receiver *r, const jxsv_depacketizer_result *frame)
 {
     jxsv_stream_config received = r->config;
-    received.width = frame->width;
-    received.height = frame->height;
-    uint32_t mismatches = 0, parameter;
+    received.width = frame->codestream_header.width;
+    received.height = frame->codestream_header.height;
+    uint32_t mismatches, parameter;
     const char *name;
-    jxsv_media_parameters_validate(&r->session->parameters, &received, &frame->metadata,
-                                   &mismatches);
+    if (jxsv_media_parameters_compare(&r->session->parameters, &received, &frame->metadata,
+                                      &mismatches) != JXSV_STATUS_METADATA_MISMATCH)
+        return;
     for (size_t i = 0; jxsv_media_parameter_name(i, &name, &parameter) == JXSV_STATUS_OK; ++i)
         if ((mismatches & parameter) != 0)
             fprintf(stderr, "the stream has another %s than the SDP\n", name);
@@ -418,15 +415,16 @@ static void report_sdp_mismatches(const receiver *r, const jxsv_depacketizer_res
 
 static void deliver_frame(receiver *r, const jxsv_depacketizer_result *frame)
 {
+    const jxsv_codestream_header *header = &frame->codestream_header;
     if (r->width == 0 && frame->codestream_status == JXSV_STATUS_OK)
     {
-        r->width = frame->width;
-        r->height = frame->height;
+        r->width = header->width;
+        r->height = header->height;
         report_sdp_mismatches(r, frame);
     }
     /* The decoder and the output file hold one size. */
-    if (frame->codestream_status != JXSV_STATUS_OK || frame->width != r->width ||
-        frame->height != r->height)
+    if (frame->codestream_status != JXSV_STATUS_OK || header->width != r->width ||
+        header->height != r->height)
     {
         ++r->rejected;
         return;
@@ -462,13 +460,15 @@ static void consume_packet(receiver *r)
             deliver_frame(r, &result);
         break;
     case JXSV_STATUS_IN_PROGRESS:
-    /* After a loss, libjxsv drops the damaged frame and resumes at the next one by itself. */
-    case JXSV_STATUS_PACKET_LOSS:
     case JXSV_STATUS_IGNORED_PACKET:
         break;
     default:
         ++r->rejected;
     }
+    /* After a loss, libjxsv drops the damaged frame and resumes at the next one by itself. The
+     * missing packets are counted above, so only frames that break off without a gap count here. */
+    if (result.incident == JXSV_STATUS_DISCONTINUITY)
+        ++r->rejected;
 }
 
 static void queue_packet(receiver *r, const rtp_packet_view *packet)
